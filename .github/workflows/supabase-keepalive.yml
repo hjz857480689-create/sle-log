@@ -1,0 +1,89 @@
+name: Keep Supabase project awake
+
+on:
+  # 每天执行两次（北京时间约 11:17 和 23:17）；GitHub Actions 使用 UTC 时间。
+  # Supabase 免费版约 7 天无活动才会暂停，两次是为了某次运行失败时仍有余量。
+  schedule:
+    - cron: "17 3 * * *"
+    - cron: "17 15 * * *"
+  # 也可在 GitHub 的 Actions 页面手动执行，用于首次验证。
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: supabase-keepalive
+  cancel-in-progress: false
+
+jobs:
+  heartbeat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Check out the current production configuration
+        uses: actions/checkout@v4
+
+      - name: Run a real database query on Supabase
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # 只从已提交的浏览器配置读取 Project URL 和 publishable key。
+          # publishable key 本来就会随静态网站公开；绝不在此使用 service_role key。
+          node <<'NODE'
+          (async () => {
+            const fs = require('node:fs');
+            const source = fs.readFileSync('supabase-config.js', 'utf8');
+            const url = source.match(/url:\s*["']([^"']+)["']/)?.[1];
+            const publishableKey = source.match(/publishableKey:\s*["']([^"']+)["']/)?.[1];
+
+            if (!url || !publishableKey) {
+              throw new Error('supabase-config.js 中未找到 Project URL 或 publishable key');
+            }
+
+            // 网络偶发失败时重试，避免一次抖动就漏掉当天的心跳。
+            const request = async (path, init = {}) => {
+              let lastError;
+              for (let attempt = 1; attempt <= 3; attempt += 1) {
+                try {
+                  const response = await fetch(new URL(path, url), {
+                    ...init,
+                    headers: { apikey: publishableKey, ...(init.headers || {}) },
+                    signal: AbortSignal.timeout(30_000)
+                  });
+                  console.log(`${path} -> HTTP ${response.status} (attempt ${attempt})`);
+                  if (response.status < 500) return response;
+                  lastError = new Error(`HTTP ${response.status}`);
+                } catch (error) {
+                  console.log(`${path} -> ${error.message} (attempt ${attempt})`);
+                  lastError = error;
+                }
+                await new Promise(resolve => setTimeout(resolve, attempt * 5_000));
+              }
+              throw new Error(`${path} 连续 3 次失败：${lastError?.message}。项目可能已被暂停，请到 Supabase 控制台点 Restore。`);
+            };
+
+            // 1. Auth 健康检查：项目暂停、域名失效或服务不可用时会直接失败。
+            const auth = await request('/auth/v1/health');
+            if (!auth.ok) throw new Error(`Supabase Auth health check failed: HTTP ${auth.status}`);
+
+            // 2. 调用 public.keepalive()，让 PostgreSQL 真正执行一次 select now()。
+            //    该函数只返回服务器时间，不读写任何用户资料。
+            const rpc = await request('/rest/v1/rpc/keepalive', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: '{}'
+            });
+            const body = await rpc.text();
+            if (rpc.status === 404) {
+              throw new Error('找不到 keepalive 函数：请先在 Supabase SQL Editor 执行 supabase/migrations/202612020001_keepalive_heartbeat.sql');
+            }
+            if (!rpc.ok) throw new Error(`Supabase keepalive RPC failed: HTTP ${rpc.status} ${body}`);
+            console.log(`Database time: ${body}`);
+          })().catch(error => {
+            console.error(error.message || error);
+            process.exitCode = 1;
+          });
+          NODE
